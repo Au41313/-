@@ -1,0 +1,717 @@
+ --[[
+    Blox Fruits FPS Menu v3
+    Только локальная графика (твой клиент), геймплей не затрагивается.
+
+    Главное отличие от v2:
+      - Каждая опция включается/выключается ОТДЕЛЬНО и сразу (живой переключатель).
+        Так видно по счётчику FPS, какая опция помогает, а какая роняет FPS.
+      - Кнопка "Эффекты скиллов" с 4 уровнями (оригинал / лёгкие / сильные / только контуры).
+      - Нет тяжёлой постоянной обработки каждого нового объекта.
+      - Кнопка "Включить рекомендуемое" включает только лёгкие и безопасные опции.
+]]
+
+local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ======================= НАСТРОЙКИ =======================
+local CULL_RADII = { 250, 400, 600, 900, 1400 }
+local cullIndex = 2
+local CullRadius = CULL_RADII[cullIndex]
+local CULL_PARTS_PER_FRAME = 120
+local CULL_SKIP_BIG_PARTS = 120
+
+local FFLAG_LIST = {
+    { "DFFlagTextureQualityOverrideEnabled", "True" },
+    { "DFIntTextureQualityOverride", "0" },
+    { "FIntRenderShadowIntensity", "0" },
+    { "DFFlagDebugPauseVoxelizer", "True" },
+    { "FIntRenderLocalLightUpdatesMax", "1" },
+    { "FIntRenderLocalLightUpdatesMin", "1" },
+    { "FIntFRMMinGrassDistance", "0" },
+    { "FIntFRMMaxGrassDistance", "0" },
+    { "FIntRenderGrassDetailStrands", "0" },
+    { "DFIntDebugFRMQualityLevelOverride", "1" },
+    { "DFIntCSGLevelOfDetailSwitchingDistance", "0" },
+    { "DFIntCSGLevelOfDetailSwitchingDistanceL12", "0" },
+    { "DFIntCSGLevelOfDetailSwitchingDistanceL23", "0" },
+    { "DFIntCSGLevelOfDetailSwitchingDistanceL34", "0" },
+    { "FFlagFastGPULightCulling3", "True" },
+}
+
+-- ======================= ОБЩЕЕ =======================
+local statusCb = function() end
+local function setStatus(t) statusCb(t) end
+
+local function isCharacterPart(inst)
+    local model = inst:FindFirstAncestorOfClass("Model")
+    return model ~= nil and model:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+local tokens = {}
+local function newToken(name)
+    local t = {}
+    tokens[name] = t
+    return t
+end
+
+-- Обход Workspace по частям, чтобы не было фриза
+local function scanWorkspace(name, fn)
+    local token = newToken(name)
+    task.spawn(function()
+        local list = Workspace:GetDescendants()
+        for i, obj in ipairs(list) do
+            if tokens[name] ~= token then return end
+            fn(obj)
+            if i % 600 == 0 then task.wait() end
+        end
+    end)
+end
+
+-- ======================= ТУМАН =======================
+local FogOrig
+local function fogOn()
+    if not FogOrig then
+        FogOrig = { fe = Lighting.FogEnd, fs = Lighting.FogStart, atmo = {} }
+        for _, v in ipairs(Lighting:GetChildren()) do
+            if v:IsA("Atmosphere") then
+                FogOrig.atmo[v] = { v.Density, v.Haze, v.Glare }
+            end
+        end
+    end
+    Lighting.FogEnd = 9e9
+    Lighting.FogStart = 9e9
+    for v in pairs(FogOrig.atmo) do
+        v.Density = 0
+        v.Haze = 0
+        v.Glare = 0
+    end
+end
+local function fogOff()
+    if not FogOrig then return end
+    Lighting.FogEnd = FogOrig.fe
+    Lighting.FogStart = FogOrig.fs
+    for v, o in pairs(FogOrig.atmo) do
+        if v.Parent then
+            v.Density, v.Haze, v.Glare = o[1], o[2], o[3]
+        end
+    end
+    FogOrig = nil
+end
+[01.12.2026 17:31] I_shadow: -- ======================= НЕБО =======================
+local SKY_FACES = { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp" }
+local SkyOrig
+local function skyOn()
+    if SkyOrig then return end
+    SkyOrig = { skies = {}, clouds = {} }
+    for _, v in ipairs(Lighting:GetChildren()) do
+        if v:IsA("Sky") then
+            local o = { stars = v.StarCount, bodies = v.CelestialBodiesShown, faces = {} }
+            for _, f in ipairs(SKY_FACES) do
+                o.faces[f] = v[f]
+                v[f] = ""
+            end
+            v.StarCount = 0
+            v.CelestialBodiesShown = false
+            SkyOrig.skies[v] = o
+        end
+    end
+    local terrain = Workspace:FindFirstChildOfClass("Terrain")
+    local clouds = terrain and terrain:FindFirstChildOfClass("Clouds")
+    if clouds then
+        SkyOrig.clouds[clouds] = clouds.Enabled
+        clouds.Enabled = false
+    end
+end
+local function skyOff()
+    if not SkyOrig then return end
+    for v, o in pairs(SkyOrig.skies) do
+        if v.Parent then
+            for f, val in pairs(o.faces) do v[f] = val end
+            v.StarCount = o.stars
+            v.CelestialBodiesShown = o.bodies
+        end
+    end
+    for c, en in pairs(SkyOrig.clouds) do
+        if c.Parent then c.Enabled = en end
+    end
+    SkyOrig = nil
+end
+
+-- ======================= ТЕНИ =======================
+local ShadowOrig
+local function shadowsOn()
+    if ShadowOrig == nil then
+        ShadowOrig = { gs = Lighting.GlobalShadows }
+    end
+    Lighting.GlobalShadows = false
+end
+local function shadowsOff()
+    if ShadowOrig then
+        Lighting.GlobalShadows = ShadowOrig.gs
+        ShadowOrig = nil
+    end
+end
+
+-- ======================= ПОСТ-ЭФФЕКТЫ (Bloom, Blur, SunRays, DoF) =======================
+local PostOrig
+local function postOn()
+    if PostOrig then return end
+    PostOrig = {}
+    for _, v in ipairs(Lighting:GetChildren()) do
+        if v:IsA("BloomEffect") or v:IsA("BlurEffect") or v:IsA("SunRaysEffect")
+            or v:IsA("DepthOfFieldEffect") then
+            PostOrig[v] = v.Enabled
+            v.Enabled = false
+        end
+    end
+end
+local function postOff()
+    if not PostOrig then return end
+    for v, en in pairs(PostOrig) do
+        if v.Parent then v.Enabled = en end
+    end
+    PostOrig = nil
+end
+
+-- ======================= ВОДА / ТЕРРЕЙН =======================
+local WaterOrig
+local function waterOn()
+    local t = Workspace:FindFirstChildOfClass("Terrain")
+    if not t or WaterOrig then return end
+    WaterOrig = {
+        t = t, ws = t.WaterWaveSize, wsp = t.WaterWaveSpeed,
+        wr = t.WaterReflectance, dec = t.Decoration,
+    }
+    t.WaterWaveSize = 0
+    t.WaterWaveSpeed = 0
+    t.WaterReflectance = 0
+    pcall(function() t.Decoration = false end)
+end
+local function waterOff()
+    if not WaterOrig then return end
+    local t = WaterOrig.t
+    t.WaterWaveSize = WaterOrig.ws
+    t.WaterWaveSpeed = WaterOrig.wsp
+    t.WaterReflectance = WaterOrig.wr
+    pcall(function() t.Decoration = WaterOrig.dec end)
+    WaterOrig = nil
+end
+
+-- ======================= НАСТРОЙКА КАЧЕСТВА ROBLOX =======================
+local QualOrig
+local function qualityOn()
+    local ok, cur = pcall(function() return settings().Rendering.QualityLevel end)
+    if ok and QualOrig == nil then QualOrig = cur end
+    pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+end
+local function qualityOff()
+    if QualOrig ~= nil then
+        pcall(function() settings().Rendering.QualityLevel = QualOrig end)
+        QualOrig = nil
+    end
+end
+[01.12.2026 17:31] I_shadow: -- ======================= ТЕКСТУРЫ МЕШЕЙ / ДЕКАЛИ =======================
+local TexOrig = setmetatable({}, { __mode = "k" })
+local function texOn()
+    scanWorkspace("tex", function(o)
+        local cn = o.ClassName
+        if cn == "MeshPart" then
+            if o.TextureID ~= "" and not isCharacterPart(o) then
+                TexOrig[o] = { "TextureID", o.TextureID }
+                o.TextureID = ""
+            end
+        elseif cn == "Decal" or cn == "Texture" then
+            if o.Transparency < 1 and not isCharacterPart(o) then
+                TexOrig[o] = { "Transparency", o.Transparency }
+                o.Transparency = 1
+            end
+        elseif cn == "SpecialMesh" then
+            if o.TextureId ~= "" and not isCharacterPart(o) then
+                TexOrig[o] = { "TextureId", o.TextureId }
+                o.TextureId = ""
+            end
+        end
+    end)
+end
+local function texOff()
+    newToken("tex")
+    for o, d in pairs(TexOrig) do
+        if o.Parent then pcall(function() o[d[1]] = d[2] end) end
+    end
+    table.clear(TexOrig)
+end
+
+-- ======================= МАТЕРИАЛЫ -> SmoothPlastic =======================
+local MatOrig = setmetatable({}, { __mode = "k" })
+local function matOn()
+    scanWorkspace("mat", function(o)
+        if o:IsA("BasePart") and not o:IsA("Terrain")
+            and (o.Material ~= Enum.Material.SmoothPlastic or o.Reflectance ~= 0)
+            and not isCharacterPart(o) then
+            MatOrig[o] = { o.Material, o.Reflectance }
+            o.Material = Enum.Material.SmoothPlastic
+            o.Reflectance = 0
+        end
+    end)
+end
+local function matOff()
+    newToken("mat")
+    for o, d in pairs(MatOrig) do
+        if o.Parent then
+            pcall(function()
+                o.Material = d[1]
+                o.Reflectance = d[2]
+            end)
+        end
+    end
+    table.clear(MatOrig)
+end
+
+-- ======================= РЕЖИМ СОВМЕСТИМОСТИ + ФЛАГИ + AFK =======================
+local TechOrig
+local function compatOn()
+    if typeof(sethiddenproperty) ~= "function" then
+        setStatus("Режим совместимости: не поддерживается")
+        return
+    end
+    pcall(function()
+        if typeof(gethiddenproperty) == "function" and TechOrig == nil then
+            TechOrig = gethiddenproperty(Lighting, "Technology")
+        end
+        sethiddenproperty(Lighting, "Technology", Enum.Technology.Compatibility)
+    end)
+end
+local function compatOff()
+    if TechOrig ~= nil and typeof(sethiddenproperty) == "function" then
+        pcall(sethiddenproperty, Lighting, "Technology", TechOrig)
+        TechOrig = nil
+    end
+end
+
+local function flagsOn()
+    if typeof(setfflag) ~= "function" then
+        setStatus("Флаги: экзекьютор не поддерживает setfflag")
+        return
+    end
+    local ok = 0
+    for _, f in ipairs(FFLAG_LIST) do
+        if pcall(setfflag, f[1], f[2]) then ok += 1 end
+    end
+    setStatus(("Флаги применены: %d/%d (откат - только перезаход)"):format(ok, #FFLAG_LIST))
+end
+local function flagsOff()
+    setStatus("Флаги не откатываются на лету, нужен перезаход")
+end
+
+local function afkOn() pcall(function() RunService:Set3dRenderingEnabled(false) end) end
+local function afkOff() pcall(function() RunService:Set3dRenderingEnabled(true) end) end
+
+-- ======================= СКРЫТИЕ ДАЛЁКИХ ОБЪЕКТОВ =======================
+local PartList = {}
+local OrigTransp = setmetatable({}, { __mode = "k" })
+local IsCulled = setmetatable({}, { __mode = "k" })
+local cullIdx = 1
+local cullConn
+[01.12.2026 17:31] I_shadow: local function cullOn()
+    if cullConn then return end
+    table.clear(PartList)
+    scanWorkspace("cull", function(o)
+        if o:IsA("BasePart") and not o:IsA("Terrain") and o.Transparency < 1
+            and o.Size.Magnitude <= CULL_SKIP_BIG_PARTS and not isCharacterPart(o) then
+            table.insert(PartList, o)
+        end
+    end)
+    cullConn = RunService.Heartbeat:Connect(function()
+        local char = LocalPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+        local pos = root.Position
+        local radius = CullRadius
+        local n = #PartList
+        for _ = 1, math.min(CULL_PARTS_PER_FRAME, n) do
+            if n == 0 then break end
+            if cullIdx > n then cullIdx = 1 end
+            local p = PartList[cullIdx]
+            if p.Parent then
+                local far = (p.Position - pos).Magnitude > radius
+                if far and not IsCulled[p] then
+                    OrigTransp[p] = p.Transparency
+                    IsCulled[p] = true
+                    p.Transparency = 1
+                elseif (not far) and IsCulled[p] then
+                    IsCulled[p] = nil
+                    p.Transparency = OrigTransp[p] or 0
+                end
+                cullIdx += 1
+            else
+                table.remove(PartList, cullIdx)
+                n -= 1
+            end
+        end
+    end)
+end
+local function cullOff()
+    newToken("cull")
+    if cullConn then
+        cullConn:Disconnect()
+        cullConn = nil
+    end
+    for p in pairs(IsCulled) do
+        if p.Parent then
+            pcall(function() p.Transparency = OrigTransp[p] or 0 end)
+        end
+    end
+    table.clear(IsCulled)
+    table.clear(PartList)
+    cullIdx = 1
+end
+
+-- ======================= ЭФФЕКТЫ СКИЛЛОВ (4 уровня) =======================
+local LEVELS = {
+    [0] = { name = "Оригинал (выкл)", life = 1,   rate = 1,    kill = false },
+    [1] = { name = "Лёгкие",          life = 0.7, rate = 0.5,  kill = false },
+    [2] = { name = "Сильные",         life = 0.4, rate = 0.2,  kill = true  },
+    [3] = { name = "Только контуры",  life = 0.2, rate = 0.08, kill = true  },
+}
+local EFF_CLASSES = {
+    ParticleEmitter = true, Trail = true, Beam = true,
+    Smoke = true, Fire = true, Sparkles = true,
+    PointLight = true, SpotLight = true, SurfaceLight = true,
+}
+local EffOrig = setmetatable({}, { __mode = "k" })
+local EffLevel = 0
+local effConn
+
+local function applyEffectRaw(o, idx)
+    local L = LEVELS[idx]
+    local cn = o.ClassName
+    local orig = EffOrig[o]
+    if cn == "ParticleEmitter" then
+        if not orig then
+            local lt = o.Lifetime
+            orig = { rate = o.Rate, lmin = lt.Min, lmax = lt.Max, le = o.LightEmission, li = o.LightInfluence }
+            EffOrig[o] = orig
+        end
+        o.Rate = orig.rate * L.rate
+        o.Lifetime = NumberRange.new(orig.lmin * L.life, orig.lmax * L.life)
+        o.LightEmission = L.kill and 0 or orig.le
+        o.LightInfluence = L.kill and 0 or orig.li
+    elseif cn == "Trail" then
+        if not orig then
+            orig = { life = o.Lifetime, le = o.LightEmission }
+            EffOrig[o] = orig
+        end
+        o.Lifetime = orig.life * L.life
+        o.LightEmission = L.kill and 0 or orig.le
+    elseif cn == "Beam" then
+        if not orig then
+            orig = { seg = o.Segments, le = o.LightEmission }
+            EffOrig[o] = orig
+        end
+        o.Segments = L.kill and 1 or orig.seg
+        o.LightEmission = L.kill and 0 or orig.le
+    elseif cn == "Smoke" or cn == "Fire" or cn == "Sparkles" then
+        if not orig then
+            orig = { en = o.Enabled }
+            EffOrig[o] = orig
+        end
+        o.Enabled = (not L.kill) and orig.en
+    else -- источники света
+        if not orig then
+            orig = { sh = o.Shadows, rg = o.Range }
+            EffOrig[o] = orig
+        end
+        o.Shadows = (not L.kill) and orig.sh
+        o.Range = L.kill and math.min(orig.rg, 12) or orig.rg
+    end
+end
+[01.12.2026 17:31] I_shadow: local function setEffectLevel(idx)
+    EffLevel = idx
+    if idx > 0 and not effConn then
+        -- лёгкая проверка нового объекта: только по таблице классов
+        effConn = Workspace.DescendantAdded:Connect(function(o)
+            if EffLevel > 0 and EFF_CLASSES[o.ClassName] then
+                pcall(applyEffectRaw, o, EffLevel)
+            end
+        end)
+    elseif idx == 0 and effConn then
+        effConn:Disconnect()
+        effConn = nil
+    end
+    scanWorkspace("eff", function(o)
+        if EFF_CLASSES[o.ClassName] and (idx > 0 or EffOrig[o]) then
+            pcall(applyEffectRaw, o, idx)
+        end
+    end)
+    if idx == 0 then
+        -- лампы/эмиттеры в Lighting
+        for _, o in ipairs(Lighting:GetDescendants()) do
+            if EffOrig[o] then pcall(applyEffectRaw, o, 0) end
+        end
+    else
+        for _, o in ipairs(Lighting:GetDescendants()) do
+            if EFF_CLASSES[o.ClassName] then pcall(applyEffectRaw, o, idx) end
+        end
+    end
+end
+
+-- ======================= GUI =======================
+local function getGuiParent()
+    if typeof(gethui) == "function" then
+        local ok, ui = pcall(gethui)
+        if ok and ui then return ui end
+    end
+    local ok, core = pcall(function() return game:GetService("CoreGui") end)
+    if ok and core then return core end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local old = getGuiParent():FindFirstChild("BF_FPS_Menu")
+if old then old:Destroy() end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "BF_FPS_Menu"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = getGuiParent()
+
+local main = Instance.new("Frame")
+main.Size = UDim2.fromOffset(300, 500)
+main.Position = UDim2.new(0, 30, 0.5, -250)
+main.BackgroundColor3 = Color3.fromRGB(24, 24, 32)
+main.BorderSizePixel = 0
+main.Active = true
+main.Parent = gui
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 12)
+local stroke = Instance.new("UIStroke", main)
+stroke.Color = Color3.fromRGB(90, 110, 255)
+stroke.Thickness = 1.5
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -50, 0, 38)
+title.Position = UDim2.fromOffset(12, 0)
+title.BackgroundTransparency = 1
+title.Text = "⚡️ FPS Menu v3 • Blox Fruits"
+title.TextColor3 = Color3.new(1, 1, 1)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 15
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = main
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(28, 28)
+closeBtn.Position = UDim2.new(1, -34, 0, 5)
+closeBtn.BackgroundColor3 = Color3.fromRGB(60, 40, 48)
+closeBtn.Text = "✕"
+closeBtn.TextColor3 = Color3.fromRGB(255, 120, 120)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 14
+closeBtn.Parent = main
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 8)
+
+local fpsLabel = Instance.new("TextLabel")
+fpsLabel.Size = UDim2.new(1, -24, 0, 22)
+fpsLabel.Position = UDim2.fromOffset(12, 40)
+fpsLabel.BackgroundTransparency = 1
+fpsLabel.Text = "FPS: --"
+fpsLabel.TextColor3 = Color3.fromRGB(120, 255, 160)
+fpsLabel.Font = Enum.Font.GothamMedium
+fpsLabel.TextSize = 14
+fpsLabel.TextXAlignment = Enum.TextXAlignment.Left
+fpsLabel.Parent = main
+
+local scroll = Instance.new("ScrollingFrame")
+scroll.Size = UDim2.new(1, -24, 0, 300)
+scroll.Position = UDim2.fromOffset(12, 66)
+scroll.BackgroundTransparency = 1
+scroll.BorderSizePixel = 0
+scroll.ScrollBarThickness = 3
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scroll.CanvasSize = UDim2.new()
+scroll.Parent = main
+Instance.new("UIListLayout", scroll).Padding = UDim.new(0, 6)
+
+local ON_COLOR = Color3.fromRGB(70, 200, 120)
+local OFF_COLOR = Color3.fromRGB(70, 70, 86)
+local Switches = {}
+
+local function makeSwitch(key, text, onFn, offFn)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -6, 0, 32)
+    btn.TextColor3 = Color3.new(1, 1, 1)
+    btn.Font = Enum.Font.GothamMedium
+    btn.TextSize = 13
+    btn.Parent = scroll
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+[01.12.2026 17:31] I_shadow: local sw = { on = false }
+    local function refresh()
+        btn.Text = (sw.on and "✔️  " or "✖️  ") .. text
+        btn.BackgroundColor3 = sw.on and ON_COLOR or OFF_COLOR
+    end
+    function sw.set(v)
+        if sw.on == v then return end
+        sw.on = v
+        refresh()
+        local ok, err = pcall(v and onFn or offFn)
+        if not ok then setStatus("Ошибка: " .. tostring(err)) end
+    end
+    refresh()
+    btn.MouseButton1Click:Connect(function() sw.set(not sw.on) end)
+    Switches[key] = sw
+    return sw
+end
+
+-- Кнопка уровня эффектов скиллов
+local effBtn = Instance.new("TextButton")
+effBtn.Size = UDim2.new(1, -6, 0, 36)
+effBtn.BackgroundColor3 = Color3.fromRGB(150, 80, 220)
+effBtn.TextColor3 = Color3.new(1, 1, 1)
+effBtn.Font = Enum.Font.GothamBold
+effBtn.TextSize = 13
+effBtn.Parent = scroll
+Instance.new("UICorner", effBtn).CornerRadius = UDim.new(0, 8)
+local function refreshEff()
+    effBtn.Text = ("✨ Эффекты скиллов: %s"):format(LEVELS[EffLevel].name)
+end
+refreshEff()
+effBtn.MouseButton1Click:Connect(function()
+    setEffectLevel((EffLevel + 1) % 4)
+    refreshEff()
+end)
+
+-- Кнопка радиуса скрытия
+local radiusBtn = Instance.new("TextButton")
+radiusBtn.Size = UDim2.new(1, -6, 0, 30)
+radiusBtn.BackgroundColor3 = Color3.fromRGB(50, 56, 90)
+radiusBtn.TextColor3 = Color3.new(1, 1, 1)
+radiusBtn.Font = Enum.Font.GothamMedium
+radiusBtn.TextSize = 12
+radiusBtn.Parent = scroll
+Instance.new("UICorner", radiusBtn).CornerRadius = UDim.new(0, 8)
+local function refreshRadius()
+    radiusBtn.Text = ("📏 Радиус скрытия: %d (нажми для смены)"):format(CullRadius)
+end
+refreshRadius()
+radiusBtn.MouseButton1Click:Connect(function()
+    cullIndex = cullIndex % #CULL_RADII + 1
+    CullRadius = CULL_RADII[cullIndex]
+    refreshRadius()
+end)
+
+makeSwitch("fog", "Убрать туман", fogOn, fogOff)
+makeSwitch("sky", "Убрать небо", skyOn, skyOff)
+makeSwitch("shadows", "Убрать тени", shadowsOn, shadowsOff)
+makeSwitch("post", "Убрать Bloom / Blur / лучи", postOn, postOff)
+makeSwitch("water", "Упростить воду и траву", waterOn, waterOff)
+makeSwitch("quality", "Минимальное качество Roblox", qualityOn, qualityOff)
+makeSwitch("cull", "Скрывать далёкие объекты", cullOn, cullOff)
+makeSwitch("tex", "Убрать текстуры мешей и декали", texOn, texOff)
+makeSwitch("mat", "Материалы -> SmoothPlastic", matOn, matOff)
+makeSwitch("compat", "Режим совместимости освещения", compatOn, compatOff)
+makeSwitch("flags", "Фаст флаги (FFlags)", flagsOn, flagsOff)
+makeSwitch("afk", "AFK: выключить 3D рендер", afkOn, afkOff)
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -24, 0, 32)
+status.Position = UDim2.fromOffset(12, 370)
+status.BackgroundTransparency = 1
+status.Text = "Включай опции по одной и смотри на FPS"
+status.TextColor3 = Color3.fromRGB(170, 170, 190)
+status.Font = Enum.Font.Gotham
+status.TextSize = 12
+status.TextWrapped = true
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.TextYAlignment = Enum.TextYAlignment.Top
+status.Parent = main
+statusCb = function(t) status.Text = t end
+
+local boostBtn = Instance.new("TextButton")
+boostBtn.Size = UDim2.new(1, -24, 0, 40)
+boostBtn.Position = UDim2.fromOffset(12, 408)
+boostBtn.BackgroundColor3 = Color3.fromRGB(90, 110, 255)
+boostBtn.Text = "🚀 ВКЛЮЧИТЬ РЕКОМЕНДУЕМОЕ"
+boostBtn.TextColor3 = Color3.new(1, 1, 1)
+boostBtn.Font = Enum.Font.GothamBold
+boostBtn.TextSize = 14
+boostBtn.Parent = main
+Instance.new("UICorner", boostBtn).CornerRadius = UDim.new(0, 10)
+
+local function resetAll()
+    for _, sw in pairs(Switches) do sw.set(false) end
+    setEffectLevel(0)
+    refreshEff()
+end
+
+boostBtn.MouseButton1Click:Connect(function()
+    -- Только лёгкие опции, которые не нагружают клиент
+    for _, k in ipairs({ "fog", "sky", "shadows", "post", "water", "quality" }) do
+        Switches[k].set(true)
+    end
+    setEffectLevel(2)
+    refreshEff()
+    setStatus("Рекомендуемое включено. Тяжёлые опции (скрытие, материалы, флаги) включай вручную.")
+end)
+[01.12.2026 17:31] I_shadow: local restoreBtn = Instance.new("TextButton")
+restoreBtn.Size = UDim2.new(1, -24, 0, 30)
+restoreBtn.Position = UDim2.fromOffset(12, 456)
+restoreBtn.BackgroundColor3 = Color3.fromRGB(46, 46, 60)
+restoreBtn.Text = "↩️ Выключить всё и вернуть как было"
+restoreBtn.TextColor3 = Color3.fromRGB(200, 200, 215)
+restoreBtn.Font = Enum.Font.Gotham
+restoreBtn.TextSize = 12
+restoreBtn.Parent = main
+Instance.new("UICorner", restoreBtn).CornerRadius = UDim.new(0, 8)
+restoreBtn.MouseButton1Click:Connect(function()
+    resetAll()
+    setStatus("Всё возвращено")
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+    resetAll()
+    gui:Destroy()
+end)
+
+-- Перетаскивание
+do
+    local dragging, dragStart, startPos
+    main.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = main.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            main.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+-- Счётчик FPS
+do
+    local frames, last = 0, os.clock()
+    RunService.RenderStepped:Connect(function()
+        frames += 1
+        local now = os.clock()
+        if now - last >= 0.5 then
+            fpsLabel.Text = ("FPS: %d"):format(math.floor(frames / (now - last)))
+            frames, last = 0, now
+        end
+    end)
+end
